@@ -17,8 +17,8 @@ from homeassistant.components.recorder.statistics import (
     statistics_during_period,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform, UnitOfVolume
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, Platform, UnitOfVolume
+from homeassistant.core import Event, HomeAssistant, ServiceCall
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_change
@@ -68,7 +68,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Acea Acqua from a config entry."""
     await _async_ensure_initialized(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    hass.async_create_task(_async_refresh_recorder_summary(hass))
+
+    if hass.is_running:
+        entry.async_create_background_task(
+            hass,
+            _async_refresh_recorder_summary(hass),
+            "acea_acqua_recorder_refresh",
+        )
+    else:
+        async def _on_ha_started(_event: Event) -> None:
+            entry.async_create_background_task(
+                hass,
+                _async_refresh_recorder_summary(hass),
+                "acea_acqua_recorder_refresh",
+            )
+
+        entry.async_on_unload(
+            hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started)
+        )
+
     return True
 
 
@@ -114,18 +132,19 @@ async def _async_ensure_initialized(hass: HomeAssistant) -> None:
 async def _async_compute_year_metrics(
     hass: HomeAssistant, statistic_id: str, fallback_total: float = 0.0
 ) -> dict[str, Any]:
-    """Query Recorder Long-Term Statistics for total cumulative sum, Jan 1st baseline, and current year consumption."""
+    """Query Recorder Long-Term Statistics once for total cumulative sum, Jan 1st baseline, and current year consumption."""
     current_year = dt_util.now().year
     jan1_utc = _local_midnight_utc(date(current_year, 1, 1))
     next_jan1_utc = _local_midnight_utc(date(current_year + 1, 1, 1))
     far_future_utc = _local_midnight_utc(date(current_year + 10, 1, 1))
 
-    total_sum = await _async_get_sum_before(hass, statistic_id, far_future_utc)
+    rows = await _async_fetch_sum_rows(hass, statistic_id, far_future_utc)
+    total_sum = _latest_sum_before(rows, far_future_utc)
     if total_sum <= 0.0 and fallback_total > 0.0:
         total_sum = fallback_total
 
-    jan1_baseline = await _async_get_sum_before(hass, statistic_id, jan1_utc)
-    year_end_sum = await _async_get_sum_before(hass, statistic_id, next_jan1_utc)
+    jan1_baseline = _latest_sum_before(rows, jan1_utc)
+    year_end_sum = _latest_sum_before(rows, next_jan1_utc)
     if year_end_sum <= 0.0 and total_sum > 0.0:
         year_end_sum = total_sum
 
@@ -150,12 +169,13 @@ async def _async_refresh_recorder_summary(hass: HomeAssistant) -> None:
     fallback_total = float(latest.get("cumulative_sum_mc") or 0.0)
 
     try:
-        recorder_instance = get_instance(hass)
-        await recorder_instance.async_block_till_done()
-    except Exception:
-        pass
+        metrics = await _async_compute_year_metrics(
+            hass, statistic_id, fallback_total=fallback_total
+        )
+    except Exception as err:  # pragma: no cover - defensive against recorder unavailability
+        _LOGGER.debug("Skipping Acea Acqua recorder refresh: %s", err)
+        return
 
-    metrics = await _async_compute_year_metrics(hass, statistic_id, fallback_total=fallback_total)
     latest.setdefault("statistic_id", statistic_id)
     latest.update(metrics)
 
@@ -267,13 +287,13 @@ def _local_midnight_utc(d: date) -> datetime:
     return dt_util.as_utc(local_dt).replace(minute=0, second=0, microsecond=0)
 
 
-async def _async_get_sum_before(
+async def _async_fetch_sum_rows(
     hass: HomeAssistant, statistic_id: str, before_utc: datetime
-) -> float:
-    """Return the latest cumulative sum strictly before before_utc, or 0.0."""
+) -> list[dict[str, Any]]:
+    """Fetch cumulative sum rows strictly before before_utc from Recorder."""
     epoch = datetime(1970, 1, 1, tzinfo=dt_util.UTC)
     if before_utc <= epoch:
-        return 0.0
+        return []
 
     stats = await get_instance(hass).async_add_executor_job(
         statistics_during_period,
@@ -285,7 +305,11 @@ async def _async_get_sum_before(
         None,
         {"sum"},
     )
-    rows = stats.get(statistic_id, [])
+    return list(stats.get(statistic_id, []))
+
+
+def _latest_sum_before(rows: list[dict[str, Any]], before_utc: datetime) -> float:
+    """Return the latest cumulative sum in rows strictly before before_utc, or 0.0."""
     before_ts = before_utc.timestamp()
     for row in reversed(rows):
         row_start = row.get("start")
@@ -296,3 +320,11 @@ async def _async_get_sum_before(
         if row.get("sum") is not None:
             return float(row["sum"])
     return 0.0
+
+
+async def _async_get_sum_before(
+    hass: HomeAssistant, statistic_id: str, before_utc: datetime
+) -> float:
+    """Return the latest cumulative sum strictly before before_utc, or 0.0."""
+    rows = await _async_fetch_sum_rows(hass, statistic_id, before_utc)
+    return _latest_sum_before(rows, before_utc)
